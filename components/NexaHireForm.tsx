@@ -531,6 +531,15 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
       setUploadProgress(100);
       setIsSubmitting(false);
 
+      if (xhr.status === 413) {
+        setSubmitBanner({
+          type: "error",
+          message:
+            "The uploaded files exceed the hosting server limit (4.5 MB). Please upload a smaller PDF.",
+        });
+        return;
+      }
+
       try {
         const payload = JSON.parse(xhr.responseText);
         if (

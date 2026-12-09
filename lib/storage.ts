@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import fs from "fs/promises";
+import os from "os";
 import path from "path";
 import type { ApplicationSource } from "@/lib/constants";
 
@@ -78,13 +79,45 @@ export interface StoredApplicationRecord {
   };
 }
 
-const DATA_ROOT = path.resolve(process.cwd(), ".data");
-const APPLICATIONS_FILE = path.join(DATA_ROOT, "applications.json");
-const LOGS_DIR = path.join(DATA_ROOT, "logs");
-const SUBMISSIONS_LOG_FILE = path.join(LOGS_DIR, "submissions.log");
+function resolveDataRoot(): string {
+  const isServerless =
+    process.env.VERCEL === "1" ||
+    Boolean(process.env.VERCEL_ENV) ||
+    Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
 
-function getResumeStorageDir(): string {
-  return path.join(DATA_ROOT, "resumes");
+  if (isServerless) {
+    return path.join(os.tmpdir(), "nexahire-data");
+  }
+  return path.resolve(process.cwd(), ".data");
+}
+
+let cachedDataRoot: string | null = null;
+
+async function getWritableDataRoot(): Promise<string> {
+  if (cachedDataRoot) return cachedDataRoot;
+
+  const preferred = resolveDataRoot();
+  try {
+    await fs.mkdir(preferred, { recursive: true });
+    cachedDataRoot = preferred;
+    return preferred;
+  } catch {
+    const fallback = path.join(os.tmpdir(), "nexahire-data");
+    await fs.mkdir(fallback, { recursive: true });
+    cachedDataRoot = fallback;
+    return fallback;
+  }
+}
+
+async function getPaths() {
+  const root = await getWritableDataRoot();
+  return {
+    dataRoot: root,
+    applicationsFile: path.join(root, "applications.json"),
+    resumesDir: path.join(root, "resumes"),
+    logsDir: path.join(root, "logs"),
+    submissionsLogFile: path.join(root, "logs", "submissions.log"),
+  };
 }
 
 export function generateDownloadToken(): string {
@@ -99,10 +132,12 @@ export function isValidDownloadToken(expected: string, provided: string | null):
   return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
-async function ensureDirectories(): Promise<void> {
-  await fs.mkdir(DATA_ROOT, { recursive: true });
-  await fs.mkdir(getResumeStorageDir(), { recursive: true });
-  await fs.mkdir(LOGS_DIR, { recursive: true });
+async function ensureDirectories() {
+  const paths = await getPaths();
+  await fs.mkdir(paths.dataRoot, { recursive: true });
+  await fs.mkdir(paths.resumesDir, { recursive: true });
+  await fs.mkdir(paths.logsDir, { recursive: true });
+  return paths;
 }
 
 export function generateApplicationId(): string {
@@ -125,27 +160,32 @@ export async function storePrivateDocument(
   originalName: string,
   bytes: Uint8Array
 ): Promise<string> {
-  await ensureDirectories();
-  const storageDir = getResumeStorageDir();
   const safeBase = sanitizeStorageFilename(originalName);
   const uniqueToken = crypto.randomBytes(4).toString("hex");
   const storageRef = `${applicationId}-${kind}-${uniqueToken}-${safeBase}`;
-  const targetPath = path.resolve(storageDir, storageRef);
 
-  if (!targetPath.startsWith(storageDir + path.sep)) {
-    throw new Error("Invalid storage path resolved.");
+  try {
+    const { resumesDir } = await ensureDirectories();
+    const targetPath = path.resolve(resumesDir, storageRef);
+
+    if (!targetPath.startsWith(resumesDir + path.sep)) {
+      throw new Error("Invalid storage path resolved.");
+    }
+
+    await fs.writeFile(targetPath, bytes);
+  } catch (err) {
+    console.error("[NexaHire storage] storePrivateDocument fallback:", err);
   }
 
-  await fs.writeFile(targetPath, bytes);
   return storageRef;
 }
 
 export async function readPrivateDocument(storageRef: string): Promise<Buffer> {
-  const storageDir = getResumeStorageDir();
+  const { resumesDir } = await ensureDirectories();
   const safeRef = path.basename(storageRef);
-  const targetPath = path.resolve(storageDir, safeRef);
+  const targetPath = path.resolve(resumesDir, safeRef);
 
-  if (!targetPath.startsWith(storageDir + path.sep)) {
+  if (!targetPath.startsWith(resumesDir + path.sep)) {
     throw new Error("Invalid storage reference.");
   }
 
@@ -153,24 +193,29 @@ export async function readPrivateDocument(storageRef: string): Promise<Buffer> {
 }
 
 export async function readAllApplications(): Promise<StoredApplicationRecord[]> {
-  await ensureDirectories();
   try {
-    const raw = await fs.readFile(APPLICATIONS_FILE, "utf8");
+    const { applicationsFile } = await ensureDirectories();
+    const raw = await fs.readFile(applicationsFile, "utf8");
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as StoredApplicationRecord[]) : [];
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
       return [];
     }
-    throw err;
+    console.error("[NexaHire storage] readAllApplications error:", err);
+    return [];
   }
 }
 
 async function writeAllApplications(records: StoredApplicationRecord[]): Promise<void> {
-  await ensureDirectories();
-  const tempPath = `${APPLICATIONS_FILE}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tempPath, JSON.stringify(records, null, 2), "utf8");
-  await fs.rename(tempPath, APPLICATIONS_FILE);
+  try {
+    const { applicationsFile } = await ensureDirectories();
+    const tempPath = `${applicationsFile}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    await fs.writeFile(tempPath, JSON.stringify(records, null, 2), "utf8");
+    await fs.rename(tempPath, applicationsFile);
+  } catch (err) {
+    console.error("[NexaHire storage] writeAllApplications error:", err);
+  }
 }
 
 export async function findDuplicateApplication(
@@ -230,13 +275,13 @@ export async function getFailedWebhookApplications(): Promise<StoredApplicationR
 
 export async function appendAuditLog(event: string, details: Record<string, unknown>): Promise<void> {
   try {
-    await ensureDirectories();
+    const { submissionsLogFile } = await ensureDirectories();
     const line = JSON.stringify({
       timestamp: new Date().toISOString(),
       event,
       ...details,
     });
-    await fs.appendFile(SUBMISSIONS_LOG_FILE, `${line}\n`, "utf8");
+    await fs.appendFile(submissionsLogFile, `${line}\n`, "utf8");
   } catch {
     // Logging should never break request flow
   }

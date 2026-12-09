@@ -220,9 +220,15 @@ export async function checkN8nWebhookHealth(): Promise<WebhookHealthResult> {
   }
 }
 
+export interface InMemoryAttachmentBytes {
+  resumeBytes?: Uint8Array;
+  coverLetterBytes?: Uint8Array;
+}
+
 export async function buildN8nFormData(
   record: StoredApplicationRecord,
-  requestOrigin?: string
+  requestOrigin?: string,
+  inMemory?: InMemoryAttachmentBytes
 ): Promise<FormData> {
   const origin = (requestOrigin || "http://localhost:3000").replace(/\/+$/, "");
   const resumeUrl = `${origin}${record.resume.accessPath}?token=${encodeURIComponent(
@@ -306,15 +312,18 @@ export async function buildN8nFormData(
   formData.append("resumeSize", String(record.resume.size));
   formData.append("resumeUrl", resumeUrl);
 
-  const resumeBuffer = await readPrivateDocument(record.resume.storageRef);
-  const resumeBlob = new Blob([new Uint8Array(resumeBuffer)], {
+  const resumeBytes =
+    inMemory?.resumeBytes ?? (await readPrivateDocument(record.resume.storageRef));
+  const resumeBlob = new Blob([new Uint8Array(resumeBytes)], {
     type: record.resume.mimeType || "application/octet-stream",
   });
   formData.append("resume", resumeBlob, record.resume.originalName);
 
   if (record.coverLetter?.kind === "file" && record.coverLetter.storageRef) {
-    const coverBuffer = await readPrivateDocument(record.coverLetter.storageRef);
-    const coverBlob = new Blob([new Uint8Array(coverBuffer)], {
+    const coverBytes =
+      inMemory?.coverLetterBytes ??
+      (await readPrivateDocument(record.coverLetter.storageRef));
+    const coverBlob = new Blob([new Uint8Array(coverBytes)], {
       type: record.coverLetter.mimeType || "application/octet-stream",
     });
     formData.append(
@@ -448,7 +457,8 @@ function parseN8nValidationErrors(obj: Record<string, unknown> | null): ParsedWe
 
 export async function dispatchN8nWebhook(
   record: StoredApplicationRecord,
-  requestOrigin?: string
+  requestOrigin?: string,
+  inMemory?: InMemoryAttachmentBytes
 ): Promise<WebhookDispatchResult> {
   const attemptTime = new Date().toISOString();
   const nextAttempts = (record.webhookAttempts ?? 0) + 1;
@@ -470,7 +480,7 @@ export async function dispatchN8nWebhook(
   }
 
   try {
-    const formData = await buildN8nFormData(record, requestOrigin);
+    const formData = await buildN8nFormData(record, requestOrigin, inMemory);
     const response = await fetch(urlCheck.url, {
       method: "POST",
       headers: {

@@ -72,7 +72,21 @@ export async function POST(request: Request) {
   const attemptTimestamp = new Date().toISOString();
 
   try {
-    const formData = await request.formData();
+    let formData: FormData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return NextResponse.json(
+        {
+          success: false,
+          status: "validation_failed",
+          submissionId,
+          message: "Invalid request payload. Expected multipart/form-data.",
+          errors: [],
+        },
+        { status: 400 }
+      );
+    }
 
     // Section A - Personal Information
     const fullName = sanitizeText(formData.get("fullName"), 120);
@@ -402,7 +416,10 @@ export async function POST(request: Request) {
     });
 
     const requestOrigin = new URL(request.url).origin;
-    const webhookResult = await dispatchN8nWebhook(record, requestOrigin);
+    const webhookResult = await dispatchN8nWebhook(record, requestOrigin, {
+      resumeBytes: resumeBytes!,
+      coverLetterBytes: coverLetterFileBytes ?? undefined,
+    });
 
     if (webhookResult.status === "webhook_rejected") {
       // Rejected attempts must not leave behind local records that block future valid retries
@@ -523,12 +540,16 @@ export async function POST(request: Request) {
       { status: 202 }
     );
   } catch (err: unknown) {
+    console.error("[NexaHire API] POST /api/recruitment/applications error:", err);
     await appendAuditLog("application_submission_error", {
+      submissionId,
       error: err instanceof Error ? err.message : "Unknown error",
     });
     return NextResponse.json(
       {
         success: false,
+        status: "submission_failed",
+        submissionId,
         message: "Unable to process your application right now. Please try again.",
       },
       { status: 500 }
