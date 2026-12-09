@@ -27,6 +27,7 @@ import {
   COVER_LETTER_ACCEPT_ATTR,
   RESUME_ACCEPT_ATTR,
   formatFileSize,
+  mapN8nFieldToFormKey,
   validateCoverLetterFileMeta,
   validateEmail,
   validateOptionalScore,
@@ -43,12 +44,52 @@ interface NexaHireFormProps {
   initialSource?: string;
 }
 
+interface WebhookHealthState {
+  status: "checking" | "valid" | "invalid";
+  message: string;
+  url?: string;
+}
+
+async function queryWebhookValidation(): Promise<WebhookHealthState> {
+  try {
+    const res = await fetch("/api/recruitment/webhooks/validate", {
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      return {
+        status: "invalid",
+        message: `Webhook validation check failed (HTTP ${res.status}).`,
+      };
+    }
+    const data = await res.json();
+    return {
+      status: data.valid ? "valid" : "invalid",
+      message:
+        typeof data.message === "string"
+          ? data.message
+          : data.valid
+            ? "Webhook verified."
+            : "Webhook validation failed.",
+      url: typeof data.url === "string" ? data.url : undefined,
+    };
+  } catch {
+    return {
+      status: "invalid",
+      message: "Could not fetch webhook validation status.",
+    };
+  }
+}
+
 interface SubmissionSuccessPayload {
   success: true;
   applicationId: string;
+  localApplicationId?: string;
   submittedAt: string;
   source: ApplicationSource;
   processingStatus: string;
+  webhookDelivered?: boolean;
+  webhookError?: string;
+  webhookResponse?: unknown;
   message: string;
   summary: {
     fullName: string;
@@ -151,11 +192,17 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
   const [submitBanner, setSubmitBanner] = useState<{
     type: "error" | "duplicate";
     message: string;
+    details?: string[];
   } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isRetryingWebhook, setIsRetryingWebhook] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [receipt, setReceipt] = useState<SubmissionSuccessPayload | null>(null);
+  const [webhookHealth, setWebhookHealth] = useState<WebhookHealthState>({
+    status: "checking",
+    message: "Checking n8n webhook...",
+  });
 
   const resumeInputRef = useRef<HTMLInputElement>(null);
   const coverLetterInputRef = useRef<HTMLInputElement>(null);
@@ -164,7 +211,16 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
   const passingYears = useMemo(() => getPassingYearOptions(), []);
   const stateOptions = useMemo(() => getStatesForCountry(form.country), [form.country]);
 
-  // Sync ?source= query param client-side & fetch active openings dynamically
+  const fetchWebhookValidation = async () => {
+    setWebhookHealth({
+      status: "checking",
+      message: "Validating n8n webhook...",
+    });
+    const nextHealth = await queryWebhookValidation();
+    setWebhookHealth(nextHealth);
+  };
+
+  // Sync ?source= query param client-side, fetch active openings, & fetch webhook validation
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const paramSource = params.get("source");
@@ -183,6 +239,12 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
       .catch(() => {
         // Retain static fallback openings
       });
+
+    queryWebhookValidation().then((nextHealth) => {
+      if (!cancelled) {
+        setWebhookHealth(nextHealth);
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -430,6 +492,16 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
     return fd;
   };
 
+  const focusFirstInvalidField = (fieldErrors: ApplicationFormErrors) => {
+    const firstKey = Object.keys(fieldErrors)[0];
+    if (!firstKey) return;
+    const el = document.getElementById(firstKey);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.focus({ preventScroll: true });
+    }
+  };
+
   const submitForm = () => {
     if (isSubmitting) return;
     setSubmitBanner(null);
@@ -437,9 +509,7 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
     const validationErrors = validateAll();
     if (Object.keys(validationErrors).length > 0) {
       setErrors(validationErrors);
-      const firstKey = Object.keys(validationErrors)[0];
-      const el = document.getElementById(firstKey);
-      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      focusFirstInvalidField(validationErrors);
       return;
     }
 
@@ -463,20 +533,67 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
 
       try {
         const payload = JSON.parse(xhr.responseText);
-        if (xhr.status >= 200 && xhr.status < 300 && payload.success) {
+        if (
+          xhr.status >= 200 &&
+          xhr.status < 300 &&
+          payload.success &&
+          typeof payload.applicationId === "string"
+        ) {
           setReceipt(payload as SubmissionSuccessPayload);
           window.scrollTo({ top: 0, behavior: "smooth" });
           return;
         }
 
-        if (payload.errors) {
-          setErrors(payload.errors as ApplicationFormErrors);
+        const mappedErrors: ApplicationFormErrors = {};
+        const detailMessages: string[] = [];
+
+        if (payload.fieldErrors && typeof payload.fieldErrors === "object") {
+          Object.assign(mappedErrors, payload.fieldErrors as ApplicationFormErrors);
+        }
+
+        if (Array.isArray(payload.errors)) {
+          for (const entry of payload.errors) {
+            if (typeof entry === "string" && entry.trim()) {
+              detailMessages.push(entry.trim());
+              const key = mapN8nFieldToFormKey(entry);
+              if (key && !mappedErrors[key]) mappedErrors[key] = entry.trim();
+            } else if (entry && typeof entry === "object") {
+              const item = entry as { field?: string; message?: string };
+              if (typeof item.message === "string" && item.message.trim()) {
+                detailMessages.push(item.message.trim());
+                const key = mapN8nFieldToFormKey(item.field || item.message);
+                if (key && !mappedErrors[key]) mappedErrors[key] = item.message.trim();
+              }
+            }
+          }
+        } else if (payload.errors && typeof payload.errors === "object") {
+          for (const [k, v] of Object.entries(payload.errors as Record<string, unknown>)) {
+            if (typeof v === "string" && v.trim()) {
+              detailMessages.push(v.trim());
+              const key = mapN8nFieldToFormKey(k) ?? (k as ApplicationFieldKey);
+              if (!mappedErrors[key]) mappedErrors[key] = v.trim();
+            }
+          }
+        }
+
+        if (Array.isArray(payload.validationErrors)) {
+          for (const msg of payload.validationErrors) {
+            if (typeof msg === "string" && msg.trim() && !detailMessages.includes(msg.trim())) {
+              detailMessages.push(msg.trim());
+            }
+          }
+        }
+
+        if (Object.keys(mappedErrors).length > 0) {
+          setErrors(mappedErrors);
+          focusFirstInvalidField(mappedErrors);
         }
 
         setSubmitBanner({
           type: xhr.status === 409 ? "duplicate" : "error",
           message:
             payload.message || "Submission failed. Please check your details and try again.",
+          details: detailMessages.length > 0 ? detailMessages : undefined,
         });
       } catch {
         setSubmitBanner({
@@ -519,13 +636,62 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
     if (coverLetterInputRef.current) coverLetterInputRef.current.value = "";
   };
 
+  const handleRetryWebhook = async () => {
+    if (!receipt || isRetryingWebhook) return;
+    setIsRetryingWebhook(true);
+    try {
+      const targetId = receipt.localApplicationId ?? receipt.applicationId;
+      const res = await fetch("/api/recruitment/webhooks/retry", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ applicationId: targetId }),
+      });
+      const data = await res.json();
+      setReceipt((prev) =>
+        prev
+          ? {
+              ...prev,
+              processingStatus: data.processingStatus ?? prev.processingStatus,
+              webhookDelivered: Boolean(data.webhookDelivered),
+              webhookError: data.webhookDelivered ? undefined : data.error ?? prev.webhookError,
+              webhookResponse: data.webhookResponse ?? prev.webhookResponse,
+              message: data.webhookDelivered
+                ? "Your application has been submitted successfully! Our recruitment team will review your application. You will receive further communication through your registered email address."
+                : prev.message,
+            }
+          : prev
+      );
+    } catch {
+      setReceipt((prev) =>
+        prev
+          ? {
+              ...prev,
+              webhookError: "Network error while retrying webhook delivery.",
+            }
+          : prev
+      );
+    } finally {
+      setIsRetryingWebhook(false);
+    }
+  };
+
   const resumeExtension = resume?.name.split(".").pop()?.toUpperCase() || "FILE";
 
   if (receipt) {
+    const isDelivered =
+      receipt.webhookDelivered ??
+      (receipt.processingStatus === "received" ||
+        receipt.processingStatus === "webhook_delivered");
     return (
       <div className="rounded-2xl border border-slate-200/90 bg-white p-8 shadow-xl shadow-slate-200/60">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 ring-8 ring-emerald-50/70">
+          <div
+            className={`mb-4 flex h-16 w-16 items-center justify-center rounded-full ring-8 ${
+              isDelivered
+                ? "bg-emerald-50 text-emerald-600 ring-emerald-50/70"
+                : "bg-amber-50 text-amber-600 ring-amber-50/70"
+            }`}
+          >
             <svg
               className="h-8 w-8"
               fill="none"
@@ -534,22 +700,61 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
               stroke="currentColor"
               aria-hidden="true"
             >
-              <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
+              {isDelivered ? (
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
+              ) : (
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z"
+                />
+              )}
             </svg>
           </div>
           <h2 className="text-2xl font-bold tracking-tight text-slate-900">
-            Application Submitted
+            {isDelivered ? "Application Received" : "Application Saved (Webhook Pending)"}
           </h2>
           <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-600">
             {receipt.message}
           </p>
         </div>
 
+        {!isDelivered && receipt.webhookError && (
+          <div
+            role="alert"
+            className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900"
+          >
+            <span>
+              <strong>Webhook Error:</strong> {receipt.webhookError}
+            </span>
+            <button
+              type="button"
+              disabled={isRetryingWebhook}
+              onClick={handleRetryWebhook}
+              className="cursor-pointer rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white transition hover:bg-amber-700 disabled:opacity-60"
+            >
+              {isRetryingWebhook ? "Retrying..." : "Retry Webhook"}
+            </button>
+          </div>
+        )}
+
         <div className="space-y-3 rounded-xl border border-slate-100 bg-slate-50/90 p-5 text-sm">
           <div className="flex items-center justify-between border-b border-slate-200/70 pb-3">
             <span className="text-slate-500">Application ID</span>
             <span className="rounded-md bg-indigo-50 px-2.5 py-1 font-mono text-xs font-semibold text-indigo-700">
               {receipt.applicationId}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-slate-500">Status</span>
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                isDelivered
+                  ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                  : "bg-amber-50 text-amber-700 ring-1 ring-amber-200"
+              }`}
+            >
+              {isDelivered ? "Received · Screening in Background" : receipt.processingStatus}
             </span>
           </div>
           <div className="flex items-center justify-between gap-4">
@@ -605,14 +810,59 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
 
   return (
     <form onSubmit={handleFormSubmit} noValidate className="space-y-6">
-      {/* Tracking & Mandatory Legend Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white/85 px-4 py-3 text-xs text-slate-600 shadow-xs backdrop-blur-xs">
-        <span>
-          Fields marked with <span className="font-semibold text-rose-500">*</span> are mandatory.
-        </span>
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 font-medium text-slate-700">
-          Source: <strong className="text-indigo-700">{source}</strong>
-        </span>
+      {/* Tracking, Webhook Validation & Mandatory Legend Bar */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white/85 px-4 py-3 text-xs text-slate-600 shadow-xs backdrop-blur-xs">
+          <span>
+            Fields marked with <span className="font-semibold text-rose-500">*</span> are mandatory.
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              title={webhookHealth.message}
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
+                webhookHealth.status === "valid"
+                  ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                  : webhookHealth.status === "invalid"
+                    ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
+                    : "bg-slate-100 text-slate-600"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  webhookHealth.status === "valid"
+                    ? "bg-emerald-500"
+                    : webhookHealth.status === "invalid"
+                      ? "bg-rose-500"
+                      : "animate-pulse bg-slate-400"
+                }`}
+              />
+              {webhookHealth.status === "valid"
+                ? "Webhook: Verified"
+                : webhookHealth.status === "invalid"
+                  ? "Webhook: Attention Needed"
+                  : "Webhook: Checking..."}
+            </span>
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 font-medium text-slate-700">
+              Source: <strong className="text-indigo-700">{source}</strong>
+            </span>
+          </div>
+        </div>
+
+        {webhookHealth.status === "invalid" && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900"
+          >
+            <span>{webhookHealth.message}</span>
+            <button
+              type="button"
+              onClick={fetchWebhookValidation}
+              className="cursor-pointer rounded-lg bg-amber-600 px-2.5 py-1 font-semibold text-white transition hover:bg-amber-700"
+            >
+              Re-check Webhook
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Section A – Personal Information */}
@@ -1235,7 +1485,7 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
       <SectionCard
         letter="E"
         title="Resume Upload"
-        subtitle="Attach your primary resume (PDF, DOC, or DOCX, max 5 MB) and optional cover letter."
+        subtitle="Attach your primary resume in PDF format (max 5 MB) for automated screening, plus optional cover letter."
       >
         <div className="space-y-6">
           {/* Drag and Drop Resume */}
@@ -1361,7 +1611,7 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
                     )}
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    PDF, DOC, or DOCX · Maximum 5 MB · One primary resume
+                    PDF only · Maximum 5 MB · Required for automated resume screening
                   </p>
                 </>
               )}
@@ -1543,13 +1793,22 @@ export default function NexaHireForm({ initialSource }: NexaHireFormProps) {
       {submitBanner && (
         <div
           role="alert"
-          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-sm ${
+          className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border px-4 py-3.5 text-sm ${
             submitBanner.type === "duplicate"
               ? "border-amber-200 bg-amber-50 text-amber-900"
               : "border-rose-200 bg-rose-50 text-rose-800"
           }`}
         >
-          <span>{submitBanner.message}</span>
+          <div className="space-y-1">
+            <p className="font-medium">{submitBanner.message}</p>
+            {submitBanner.details && submitBanner.details.length > 0 && (
+              <ul className="list-disc pl-5 text-xs">
+                {submitBanner.details.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            )}
+          </div>
           {submitBanner.type === "error" && (
             <button
               type="button"

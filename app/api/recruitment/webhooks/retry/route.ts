@@ -1,15 +1,8 @@
 import { NextResponse } from "next/server";
-import { dispatchN8nWebhook, isAuthorizedAutomationRequest } from "@/lib/n8n";
+import { dispatchN8nWebhook } from "@/lib/n8n";
 import { getApplicationById, getFailedWebhookApplications } from "@/lib/storage";
 
 export async function POST(request: Request) {
-  if (process.env.N8N_WEBHOOK_SECRET?.trim() && !isAuthorizedAutomationRequest(request)) {
-    return NextResponse.json(
-      { success: false, message: "Unauthorized." },
-      { status: 401 }
-    );
-  }
-
   let targetId: string | undefined;
   try {
     const body = await request.json();
@@ -34,7 +27,10 @@ export async function POST(request: Request) {
     return NextResponse.json({
       success: result.status === "webhook_delivered",
       applicationId: record.applicationId,
-      result,
+      processingStatus: result.status,
+      webhookDelivered: result.status === "webhook_delivered",
+      ...(result.error ? { error: result.error } : {}),
+      webhookResponse: result.webhookData ?? null,
     });
   }
 

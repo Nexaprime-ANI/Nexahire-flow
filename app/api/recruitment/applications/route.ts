@@ -1,17 +1,21 @@
+import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { normalizeApplicationSource } from "@/lib/constants";
 import { dispatchN8nWebhook } from "@/lib/n8n";
 import {
   StoredApplicationRecord,
   appendAuditLog,
+  deleteApplicationRecord,
   findDuplicateApplication,
   generateApplicationId,
+  generateDownloadToken,
   saveApplicationRecord,
   storePrivateDocument,
 } from "@/lib/storage";
 import {
   ApplicationFormErrors,
   sanitizeText,
+  toStructuredValidationErrors,
   validateCoverLetterFileMeta,
   validateEmail,
   validateOptionalScore,
@@ -64,6 +68,9 @@ function parseSkillsField(formData: FormData): string[] {
 }
 
 export async function POST(request: Request) {
+  const submissionId = `SUB-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+  const attemptTimestamp = new Date().toISOString();
+
   try {
     const formData = await request.formData();
 
@@ -237,11 +244,26 @@ export async function POST(request: Request) {
     }
 
     if (Object.keys(errors).length > 0) {
+      const structuredErrors = toStructuredValidationErrors(errors);
+      await appendAuditLog("submission_tracking", {
+        submissionId,
+        submittedAt: attemptTimestamp,
+        candidateEmail: email || null,
+        validationStatus: "validation_failed",
+        invalidFields: structuredErrors.map((e) => e.field),
+        errorDetails: structuredErrors,
+        applicationId: null,
+        processingStatus: "validation_failed",
+      });
+
       return NextResponse.json(
         {
           success: false,
-          message: "Please fix the highlighted validation errors before submitting.",
-          errors,
+          status: "validation_failed",
+          submissionId,
+          message: "Please correct the errors in your application.",
+          errors: structuredErrors,
+          fieldErrors: errors,
         },
         { status: 400 }
       );
@@ -250,17 +272,29 @@ export async function POST(request: Request) {
     // Duplicate application check
     const existing = await findDuplicateApplication(email, jobTitle);
     if (existing) {
-      await appendAuditLog("duplicate_application_blocked", {
-        email,
-        jobTitle,
-        existingApplicationId: existing.applicationId,
+      await appendAuditLog("submission_tracking", {
+        submissionId,
+        submittedAt: attemptTimestamp,
+        candidateEmail: email,
+        validationStatus: "validation_failed",
+        invalidFields: ["email", "position"],
+        errorDetails: [
+          {
+            field: "email",
+            code: "DUPLICATE",
+            message: `Existing application reference: ${existing.applicationId}`,
+          },
+        ],
+        applicationId: null,
+        processingStatus: "duplicate",
       });
       return NextResponse.json(
         {
           success: false,
+          status: "duplicate",
           code: "DUPLICATE_APPLICATION",
-          existingApplicationId: existing.applicationId,
-          message: `An application from ${email} for "${jobTitle}" has already been received (Reference: ${existing.applicationId}).`,
+          submissionId,
+          message: `An application from ${email} for "${jobTitle}" has already been received.`,
         },
         { status: 409 }
       );
@@ -348,6 +382,7 @@ export async function POST(request: Request) {
         size: resumeFile.size,
         storageRef: resumeStorageRef,
         accessPath: `/api/recruitment/resumes/${applicationId}`,
+        downloadToken: generateDownloadToken(),
       },
       ...(coverLetterRecord ? { coverLetter: coverLetterRecord } : {}),
       consents: {
@@ -369,15 +404,112 @@ export async function POST(request: Request) {
     const requestOrigin = new URL(request.url).origin;
     const webhookResult = await dispatchN8nWebhook(record, requestOrigin);
 
+    if (webhookResult.status === "webhook_rejected") {
+      // Rejected attempts must not leave behind local records that block future valid retries
+      await deleteApplicationRecord(applicationId);
+
+      await appendAuditLog("submission_tracking", {
+        submissionId,
+        submittedAt: attemptTimestamp,
+        candidateEmail: email,
+        validationStatus: "validation_failed",
+        invalidFields: webhookResult.structuredErrors?.map((e) => e.field) ?? [],
+        errorDetails: webhookResult.structuredErrors ?? [],
+        applicationId: null,
+        processingStatus: webhookResult.duplicate ? "duplicate" : "validation_failed",
+      });
+
+      const preservedStatus =
+        webhookResult.duplicate
+          ? 409
+          : webhookResult.httpStatus === 400 || webhookResult.httpStatus === 422
+            ? webhookResult.httpStatus
+            : 400;
+
+      return NextResponse.json(
+        {
+          success: false,
+          status: webhookResult.duplicate ? "duplicate" : "validation_failed",
+          code: webhookResult.duplicate ? "DUPLICATE_APPLICATION" : "WEBHOOK_VALIDATION_FAILED",
+          submissionId,
+          processingStatus: "validation_failed",
+          message:
+            webhookResult.error ||
+            "Please correct the errors in your application.",
+          errors: webhookResult.structuredErrors ?? [],
+          ...(webhookResult.validationErrors ? { fieldErrors: webhookResult.validationErrors } : {}),
+          ...(webhookResult.validationMessages
+            ? { validationErrors: webhookResult.validationMessages }
+            : {}),
+          webhookResponse: webhookResult.webhookData ?? null,
+        },
+        { status: preservedStatus }
+      );
+    }
+
+    if (webhookResult.status !== "webhook_delivered") {
+      await appendAuditLog("submission_tracking", {
+        submissionId,
+        submittedAt: attemptTimestamp,
+        candidateEmail: email,
+        validationStatus: "validation_passed",
+        invalidFields: [],
+        errorDetails: [
+          {
+            field: "webhook",
+            code: "WEBHOOK_UNAVAILABLE",
+            message: webhookResult.error || "n8n webhook unavailable",
+          },
+        ],
+        applicationId: null,
+        processingStatus: "webhook_failed",
+      });
+
+      return NextResponse.json(
+        {
+          success: false,
+          status: "submission_failed",
+          submissionId,
+          processingStatus: "webhook_failed",
+          message:
+            "Unable to submit your application to the recruitment system right now. Please try again in a moment.",
+          ...(webhookResult.error ? { webhookError: webhookResult.error } : {}),
+        },
+        { status: 502 }
+      );
+    }
+
+    const finalApplicationId = webhookResult.remoteApplicationId ?? applicationId;
+    const finalSubmittedAt = webhookResult.remoteSubmittedAt ?? submittedAt;
+
+    await appendAuditLog("submission_tracking", {
+      submissionId,
+      submittedAt: finalSubmittedAt,
+      candidateEmail: email,
+      validationStatus: "validation_passed",
+      invalidFields: [],
+      errorDetails: [],
+      applicationId: finalApplicationId,
+      processingStatus: webhookResult.remoteStatus ?? "received",
+    });
+
     return NextResponse.json(
       {
         success: true,
-        applicationId,
-        submittedAt,
+        status: webhookResult.remoteStatus ?? "received",
+        submissionId,
+        applicationId: finalApplicationId,
+        application_id: finalApplicationId,
+        localApplicationId: applicationId,
+        submittedAt: finalSubmittedAt,
+        submitted_at: finalSubmittedAt,
         source,
-        processingStatus: webhookResult.status,
+        processingStatus: webhookResult.remoteStatus ?? "received",
+        webhookDelivered: true,
+        webhookResponse: webhookResult.webhookData ?? null,
         message:
-          "Your application has been submitted successfully! Our recruitment team will review your application. You will receive further communication through your registered email address.",
+          webhookResult.remoteMessage ||
+          "Application received successfully. Screening will continue in the background.",
         summary: {
           fullName: record.personal.fullName,
           email: record.personal.email,
@@ -388,7 +520,7 @@ export async function POST(request: Request) {
           resumeSize: record.resume.size,
         },
       },
-      { status: 201 }
+      { status: 202 }
     );
   } catch (err: unknown) {
     await appendAuditLog("application_submission_error", {

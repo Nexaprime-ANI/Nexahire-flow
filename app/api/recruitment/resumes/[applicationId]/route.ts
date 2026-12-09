@@ -1,21 +1,14 @@
 import { NextResponse } from "next/server";
-import { isAuthorizedAutomationRequest } from "@/lib/n8n";
-import { getApplicationById, readPrivateDocument } from "@/lib/storage";
+import {
+  getApplicationById,
+  isValidDownloadToken,
+  readPrivateDocument,
+} from "@/lib/storage";
 
 export async function GET(
   request: Request,
   context: { params: Promise<{ applicationId: string }> }
 ) {
-  if (!isAuthorizedAutomationRequest(request)) {
-    return NextResponse.json(
-      {
-        success: false,
-        message: "Unauthorized. Valid automation secret required.",
-      },
-      { status: 401 }
-    );
-  }
-
   const { applicationId } = await context.params;
   const record = await getApplicationById(applicationId);
 
@@ -23,6 +16,22 @@ export async function GET(
     return NextResponse.json(
       { success: false, message: "Application not found." },
       { status: 404 }
+    );
+  }
+
+  const url = new URL(request.url);
+  const providedToken =
+    url.searchParams.get("token")?.trim() ??
+    request.headers.get("x-resume-token")?.trim() ??
+    null;
+
+  if (!isValidDownloadToken(record.resume.downloadToken, providedToken)) {
+    return NextResponse.json(
+      {
+        success: false,
+        message: "Unauthorized. Valid resume download token required.",
+      },
+      { status: 401 }
     );
   }
 

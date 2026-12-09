@@ -1,12 +1,8 @@
 export const MAX_RESUME_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 
-export const ACCEPTED_RESUME_EXTENSIONS = [".pdf", ".doc", ".docx"] as const;
+export const ACCEPTED_RESUME_EXTENSIONS = [".pdf"] as const;
 
-export const ACCEPTED_RESUME_MIME_TYPES = new Set([
-  "application/pdf",
-  "application/msword",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-]);
+export const ACCEPTED_RESUME_MIME_TYPES = new Set(["application/pdf"]);
 
 export const RESUME_ACCEPT_ATTR = [
   ...ACCEPTED_RESUME_EXTENSIONS,
@@ -16,7 +12,9 @@ export const RESUME_ACCEPT_ATTR = [
 export const ACCEPTED_COVER_LETTER_EXTENSIONS = [".pdf", ".doc", ".docx", ".txt"] as const;
 
 export const ACCEPTED_COVER_LETTER_MIME_TYPES = new Set([
-  ...ACCEPTED_RESUME_MIME_TYPES,
+  "application/pdf",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "text/plain",
 ]);
 
@@ -60,7 +58,160 @@ export type ApplicationFieldKey =
   | "privacyConsent"
   | "communicationConsent";
 
+export type ValidationErrorCode =
+  | "REQUIRED"
+  | "INVALID_FORMAT"
+  | "FILE_REQUIRED"
+  | "INVALID_FILE_TYPE"
+  | "FILE_TOO_LARGE"
+  | "CONSENT_REQUIRED";
+
+export interface StructuredValidationError {
+  field: string;
+  code: ValidationErrorCode;
+  message: string;
+}
+
 export type ApplicationFormErrors = Partial<Record<ApplicationFieldKey, string>>;
+
+const N8N_FIELD_TO_FORM_KEY: Record<string, ApplicationFieldKey> = {
+  full_name: "fullName",
+  fullname: "fullName",
+  email: "email",
+  phone: "mobileNumber",
+  mobilenumber: "mobileNumber",
+  alternatenumber: "alternateNumber",
+  department: "department",
+  position: "jobTitle",
+  job_title: "jobTitle",
+  jobtitle: "jobTitle",
+  experience_level: "experienceLevel",
+  experiencelevel: "experienceLevel",
+  employmenttype: "employmentType",
+  employmentstatus: "employmentStatus",
+  applicationtype: "applicationType",
+  location: "currentLocation",
+  currentlocation: "currentLocation",
+  state: "state",
+  country: "country",
+  qualification: "highestQualification",
+  highestqualification: "highestQualification",
+  degree: "degree",
+  college: "college",
+  passingyear: "passingYear",
+  totalexperience: "totalExperience",
+  skills: "skills",
+  linkedin: "linkedinUrl",
+  linkedinurl: "linkedinUrl",
+  portfolio: "portfolioUrl",
+  portfoliourl: "portfolioUrl",
+  resume: "resume",
+  cover_letter: "coverLetter",
+  coverletter: "coverLetter",
+  consent: "privacyConsent",
+  accuracydeclaration: "accuracyDeclaration",
+  privacyconsent: "privacyConsent",
+  communicationconsent: "communicationConsent",
+};
+
+const FORM_KEY_TO_N8N_FIELD: Partial<Record<ApplicationFieldKey, string>> = {
+  fullName: "full_name",
+  email: "email",
+  mobileNumber: "phone",
+  alternateNumber: "alternateNumber",
+  currentLocation: "location",
+  state: "state",
+  country: "country",
+  linkedinUrl: "linkedin",
+  portfolioUrl: "portfolio",
+  applicationType: "applicationType",
+  department: "department",
+  jobTitle: "position",
+  employmentType: "employmentType",
+  experienceLevel: "experience_level",
+  employmentStatus: "employmentStatus",
+  highestQualification: "qualification",
+  degree: "degree",
+  college: "college",
+  passingYear: "passingYear",
+  percentageOrCgpa: "percentageOrCgpa",
+  totalExperience: "totalExperience",
+  skills: "skills",
+  resume: "resume",
+  coverLetter: "cover_letter",
+  accuracyDeclaration: "consent",
+  privacyConsent: "consent",
+  communicationConsent: "consent",
+};
+
+export function toN8nFieldName(key: ApplicationFieldKey): string {
+  return FORM_KEY_TO_N8N_FIELD[key] ?? key;
+}
+
+export function mapN8nFieldToFormKey(rawField: string): ApplicationFieldKey | undefined {
+  const normalized = rawField.trim().toLowerCase();
+  if (N8N_FIELD_TO_FORM_KEY[normalized]) {
+    return N8N_FIELD_TO_FORM_KEY[normalized];
+  }
+  if (normalized.includes("full_name") || normalized.includes("fullname")) return "fullName";
+  if (normalized.includes("email")) return "email";
+  if (normalized.includes("phone") || normalized.includes("mobile")) return "mobileNumber";
+  if (normalized.includes("department")) return "department";
+  if (normalized.includes("position") || normalized.includes("job_title")) return "jobTitle";
+  if (normalized.includes("experience_level")) return "experienceLevel";
+  if (normalized.includes("location")) return "currentLocation";
+  if (normalized.includes("qualification")) return "highestQualification";
+  if (normalized.includes("linkedin")) return "linkedinUrl";
+  if (normalized.includes("portfolio")) return "portfolioUrl";
+  if (normalized.includes("resume")) return "resume";
+  if (normalized.includes("consent")) return "privacyConsent";
+  return undefined;
+}
+
+export function inferValidationErrorCode(field: string, message: string): ValidationErrorCode {
+  const lowerMsg = message.toLowerCase();
+  const lowerField = field.toLowerCase();
+
+  if (lowerField === "resume" || lowerMsg.includes("resume")) {
+    if (lowerMsg.includes("5 mb") || lowerMsg.includes("exceed") || lowerMsg.includes("large")) {
+      return "FILE_TOO_LARGE";
+    }
+    if (
+      lowerMsg.includes("pdf") ||
+      lowerMsg.includes("format") ||
+      lowerMsg.includes("type") ||
+      lowerMsg.includes("signature")
+    ) {
+      return "INVALID_FILE_TYPE";
+    }
+    return "FILE_REQUIRED";
+  }
+
+  if (lowerField.includes("consent") || lowerMsg.includes("consent")) {
+    return "CONSENT_REQUIRED";
+  }
+
+  if (lowerMsg.includes("required") || lowerMsg.includes("missing")) {
+    return "REQUIRED";
+  }
+
+  return "INVALID_FORMAT";
+}
+
+export function toStructuredValidationErrors(
+  errors: ApplicationFormErrors
+): StructuredValidationError[] {
+  return Object.entries(errors)
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0)
+    .map(([key, message]) => {
+      const n8nField = toN8nFieldName(key as ApplicationFieldKey);
+      return {
+        field: n8nField,
+        code: inferValidationErrorCode(n8nField, message),
+        message,
+      };
+    });
+}
 
 export function sanitizeText(value: unknown, maxLength = 500): string {
   if (typeof value !== "string") return "";
@@ -101,28 +252,26 @@ export function validatePhone(value: string, required: boolean, label: string): 
   if (!trimmed) {
     return required ? `${label} is required.` : undefined;
   }
-  const digitsOnly = trimmed.replace(/\D/g, "");
-  if (digitsOnly.length < 7 || digitsOnly.length > 15) {
-    return `Please enter a valid ${label.toLowerCase()} (7–15 digits).`;
-  }
-  if (!/^[+\d\s().-]+$/.test(trimmed)) {
+  if (!/^[+\d\s()-]+$/.test(trimmed)) {
     return `${label} contains invalid characters.`;
+  }
+  const normalized = trimmed.replace(/[\s()-]/g, "");
+  if (!/^\+?[0-9]{7,15}$/.test(normalized)) {
+    return `Please enter a valid ${label.toLowerCase()} (7–15 digits).`;
   }
   return undefined;
 }
 
+const STRICT_URL_REGEX =
+  /^https?:\/\/(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s]*)?$/i;
+
 export function validateOptionalUrl(value: string, label: string): string | undefined {
   const trimmed = value.trim();
   if (!trimmed) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return `${label} must start with http:// or https://.`;
-    }
-    return undefined;
-  } catch {
-    return `Please enter a valid ${label} (including https://).`;
+  if (!STRICT_URL_REGEX.test(trimmed)) {
+    return `Please enter a valid ${label} (e.g. https://example.com).`;
   }
+  return undefined;
 }
 
 export function validatePassingYear(value: string): string | undefined {
@@ -171,7 +320,7 @@ export function validateResumeMeta(file: {
   const hasValidMime = file.type ? ACCEPTED_RESUME_MIME_TYPES.has(file.type) : false;
 
   if (!hasValidExtension && !hasValidMime) {
-    return "Unsupported resume format. Only PDF, DOC, and DOCX files are allowed.";
+    return "Resume must be a PDF file for automated resume screening.";
   }
 
   if (file.size === 0) {
@@ -179,7 +328,7 @@ export function validateResumeMeta(file: {
   }
 
   if (file.size > MAX_RESUME_SIZE_BYTES) {
-    return "Resume file size exceeds the 5 MB limit.";
+    return "Resume file must not exceed 5 MB.";
   }
 
   return undefined;

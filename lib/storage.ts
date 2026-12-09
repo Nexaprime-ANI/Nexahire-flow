@@ -6,6 +6,7 @@ import type { ApplicationSource } from "@/lib/constants";
 export type ProcessingStatus =
   | "pending_webhook"
   | "webhook_delivered"
+  | "webhook_rejected"
   | "webhook_failed"
   | "webhook_not_configured";
 
@@ -17,6 +18,7 @@ export interface StoredApplicationRecord {
   webhookAttempts: number;
   lastWebhookAttemptAt?: string;
   lastWebhookError?: string;
+  webhookResponse?: unknown;
   personal: {
     fullName: string;
     email: string;
@@ -59,6 +61,7 @@ export interface StoredApplicationRecord {
     size: number;
     storageRef: string;
     accessPath: string;
+    downloadToken: string;
   };
   coverLetter?: {
     kind: "text" | "file";
@@ -81,13 +84,19 @@ const LOGS_DIR = path.join(DATA_ROOT, "logs");
 const SUBMISSIONS_LOG_FILE = path.join(LOGS_DIR, "submissions.log");
 
 function getResumeStorageDir(): string {
-  const configured = process.env.RESUME_STORAGE_DIR?.trim();
-  if (!configured) {
-    return path.join(DATA_ROOT, "resumes");
-  }
-  return path.isAbsolute(configured)
-    ? path.resolve(configured)
-    : path.resolve(process.cwd(), configured);
+  return path.join(DATA_ROOT, "resumes");
+}
+
+export function generateDownloadToken(): string {
+  return crypto.randomBytes(24).toString("hex");
+}
+
+export function isValidDownloadToken(expected: string, provided: string | null): boolean {
+  if (!expected || !provided) return false;
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const providedBuf = Buffer.from(provided, "utf8");
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
 async function ensureDirectories(): Promise<void> {
@@ -204,6 +213,14 @@ export async function getApplicationById(
 ): Promise<StoredApplicationRecord | undefined> {
   const records = await readAllApplications();
   return records.find((r) => r.applicationId === applicationId);
+}
+
+export async function deleteApplicationRecord(applicationId: string): Promise<void> {
+  const records = await readAllApplications();
+  const filtered = records.filter((r) => r.applicationId !== applicationId);
+  if (filtered.length !== records.length) {
+    await writeAllApplications(filtered);
+  }
 }
 
 export async function getFailedWebhookApplications(): Promise<StoredApplicationRecord[]> {

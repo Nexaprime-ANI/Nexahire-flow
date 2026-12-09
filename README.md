@@ -8,7 +8,7 @@ Candidate application portal built with Next.js for **NexaPrime Pvt. Ltd.**, int
    ```bash
    npm install
    ```
-2. Copy `.env.example` to `.env.local` and configure `N8N_WEBHOOK_URL` and `N8N_WEBHOOK_SECRET`.
+2. Copy `.env.example` to `.env.local` (or ensure `N8N_WEBHOOK_URL` is configured).
 3. Run the development server:
    ```bash
    npm run dev

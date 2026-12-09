@@ -184,6 +184,16 @@ export const GENERAL_JOB_OPTIONS = [
   "Other",
 ] as const;
 
+export function findJobOpeningId(jobTitle: string): string {
+  const normalized = jobTitle.trim().toLowerCase();
+  const match = ACTIVE_JOB_OPENINGS.find(
+    (opening) => opening.title.toLowerCase() === normalized
+  );
+  if (match) return match.id;
+  if (normalized.includes("general")) return "general";
+  return "other";
+}
+
 export const SUGGESTED_SKILLS = [
   "JavaScript",
   "TypeScript",
